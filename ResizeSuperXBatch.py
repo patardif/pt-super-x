@@ -1,8 +1,8 @@
-import torch
 import argparse
 import os
 import datetime
 from ResizeSuperX import ResizeSuperX
+import utils.SuperXUtilities as SuperXUtilities
 
 class ResizeSuperXBatch():
     def __init__(self, modelFolderPath: str, image_input_folder: str, image_output_folder: str, scaleFactor: int, shouldDenoiseInputImage: bool, sharpness: float|None, devicearg: str|None, gpuIndex: int):
@@ -22,6 +22,9 @@ class ResizeSuperXBatch():
         start = datetime.datetime.now()
 
         imageFileNames = self.getListOfFiles(self.image_input_folder)
+        if not imageFileNames:
+            print(f'no jpg/jpeg/png images found in {self.image_input_folder}')
+            raise SystemExit(1)
         index = 1
         for imageFileName in imageFileNames:
             # get file name without extension or directory
@@ -56,39 +59,27 @@ class ResizeSuperXBatch():
         print(f"took {formatted_duration}")
 
     def getCudaDeviceName(self, deviceName: str="cuda", gpuNumber: int=0) -> str:
-        result = "cuda"
-        if deviceName is not None and deviceName == "cuda":
-            # return cuda gpu number if available otherwise return default cuda or cpu if no cuda available
-            if torch.cuda.is_available():
-                if gpuNumber is not None:
-                    num_of_gpus = torch.cuda.device_count()
-                    if num_of_gpus > gpuNumber:
-                        result = f"cuda:{gpuNumber}"
-            else:
-                result = "cpu"
-        else:
-            result = "cpu"
-        return result
+        return SuperXUtilities.getCudaDeviceName(deviceName, gpuNumber)
 
     def getListOfFiles(self, dirName: str, traversal: bool = False) -> list[str]:
+        image_exts = {'.jpg', '.jpeg', '.png'}
         listOfFile = os.listdir(dirName)
         allFiles = list()
         # Iterate over all the entries
         for entry in listOfFile:
             # Create full path
             fullPath = os.path.join(dirName, entry)
-            filename = entry
             # If entry is a directory then get the list of files in this directory
             if traversal and os.path.isdir(fullPath):
-                allFiles = allFiles + self.getListOfFiles(fullPath)
+                allFiles = allFiles + self.getListOfFiles(fullPath, traversal)
             else:
-                if entry.endswith('.jpg') or entry.endswith('.png'):
+                if os.path.splitext(entry)[1].lower() in image_exts:
                     allFiles.append(fullPath)
 
         return allFiles
 
 
-if __name__ == "__main__":
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description='Parser for getting arguments',
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
@@ -96,13 +87,15 @@ if __name__ == "__main__":
     parser.add_argument('--model_folder_path', required=False, default='models', type=str, dest='model_folder_path', help='The directory where the model pth files are located.')
     parser.add_argument('--image_input_folder', required=True, default='images/inputs', type=str, dest='image_input_folder', help='The image folder path of the source images to enhance.')
     parser.add_argument('--image_output_folder', required=True, default='images/outputs', type=str, dest='image_output_folder', help='The image folder path where to save the generated enhanced image file.')
-    parser.add_argument('--scale', type=int, default=2, help='scale image: 2, 4, 8, 16, 32. Not supporting 4x or 8x as of now')
-    parser.add_argument("--denoise_input_image", required=False, default=False, type=bool, dest="denoise_input_image", help='If true will denoise the input image prior to enlarge it.')
+    parser.add_argument('--scale', type=int, default=2, choices=[2, 8], help='scale image: 2 or 8')
+    parser.add_argument("--denoise_input_image", required=False, default=False, type=SuperXUtilities.parse_bool, dest="denoise_input_image", help='If true will denoise the input image prior to enlarge it.')
     parser.add_argument('--sharpness', type=float, default=None, help='the sharpness index')
-    parser.add_argument('--device', required=False, default=None, type=str, dest='device', help='None, cpu or cuda')
+    parser.add_argument('--device', required=False, default=None, type=str, dest='device', help='cpu, cuda, cuda:N, or omit to prefer CUDA when available')
     parser.add_argument('--gpu_index', required=False, default=0, type=int, dest='gpu_index', help='if device is cuda can specify the gpu number if many are available')
+    return parser
 
-    args = parser.parse_args()
+if __name__ == "__main__":
+    args = build_parser().parse_args()
 
     app = ResizeSuperXBatch(args.model_folder_path, args.image_input_folder, args.image_output_folder, args.scale, args.denoise_input_image, args.sharpness, args.device, args.gpu_index)
     app.run()

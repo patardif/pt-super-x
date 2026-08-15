@@ -1,3 +1,4 @@
+import argparse
 import torch
 from torch import nn
 import numpy as np
@@ -5,6 +6,30 @@ from PIL import Image
 import cv2
 from utils.TileMax import TileMax
 from utils.BaseResizeSuperX import BaseResizeSuperX
+
+
+def load_model_state_dict(path: str, device: str):
+    try:
+        loaded = torch.load(path, map_location=device, weights_only=True)
+    except Exception:
+        loaded = torch.load(path, map_location=device, weights_only=False)
+    if isinstance(loaded, dict):
+        nested = loaded.get('state_dict')
+        if isinstance(nested, dict):
+            return nested
+        return loaded
+    return loaded.state_dict()
+
+
+def parse_bool(value):
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in ('true', '1', 'yes', 'y'):
+        return True
+    if text in ('false', '0', 'no', 'n'):
+        return False
+    raise argparse.ArgumentTypeError(f'expected true/false, got {value!r}')
 
 def sharpen_image(pil_image: Image, sharpen_amount: float):
     '''
@@ -47,9 +72,10 @@ def generate_image(baseResizeSuperX: BaseResizeSuperX, scale: int, model: nn.Mod
     '''
     # Load images
     if tile is None:
-        tile = Image.open(fn)
-    img = tile
-    img = img.convert('RGB')
+        with Image.open(fn) as opened:
+            img = opened.convert('RGB')
+    else:
+        img = tile.convert('RGB')
 
     enhanced_image = baseResizeSuperX.apply_model(model, img)
 
@@ -59,16 +85,14 @@ def get_gpu_memory(gpu_index: int):
     '''
     Check how much GPU ram is available.
     '''
-    if torch.cuda.is_available():
-        for i in range(torch.cuda.device_count()):
-            if gpu_index == i:
-                free_mem = torch.cuda.get_device_properties(i).total_memory - torch.cuda.memory_allocated(i)
-                total_mem = torch.cuda.get_device_properties(i).total_memory
-                used_mem = torch.cuda.memory_allocated(i)
-                return total_mem
-
-    else:
+    if not torch.cuda.is_available():
         print("No GPU available")
+        return None
+
+    count = torch.cuda.device_count()
+    if gpu_index < 0 or gpu_index >= count:
+        raise ValueError(f'gpu_index {gpu_index} is out of range (0..{count - 1})')
+    return torch.cuda.get_device_properties(gpu_index).total_memory
 
 def getPerformanceTileMax(device: str, gpu_ram: int | None) -> TileMax:
     '''
@@ -86,24 +110,44 @@ def getPerformanceTileMax(device: str, gpu_ram: int | None) -> TileMax:
     return TileMax(max_16=256, max_8=384, max_2=1536) # default for cpu and any unknown
 
 def getCudaDeviceName(deviceName: str ="cuda", gpuNumber: int =0):
-    result = "cuda"
-    if deviceName is not None and deviceName == "cuda":
-        # return cuda gpu number if available otherwise return default cuda or cpu if no cuda available
-        if torch.cuda.is_available():
-            if gpuNumber is not None:
-                num_of_gpus = torch.cuda.device_count()
-                if num_of_gpus > gpuNumber:
-                    result = f"cuda:{gpuNumber}"
-        else:
-            result = "cpu"
+    index = gpuNumber if gpuNumber is not None else 0
+
+    if deviceName is None or str(deviceName).strip() == '':
+        want_cuda = True
     else:
-        result = "cpu"
-    return result
+        name = str(deviceName).strip().lower()
+        if name == 'cpu':
+            return 'cpu'
+        if name == 'cuda':
+            want_cuda = True
+        elif name.startswith('cuda:'):
+            want_cuda = True
+            try:
+                index = int(name.split(':', 1)[1])
+            except ValueError as exc:
+                raise ValueError(f'invalid device name: {deviceName}') from exc
+        else:
+            raise ValueError(f'unknown device {deviceName!r}; use cpu, cuda, or cuda:N')
+
+    if not want_cuda or not torch.cuda.is_available():
+        return 'cpu'
+
+    count = torch.cuda.device_count()
+    if index < 0 or index >= count:
+        raise ValueError(f'gpu_index {index} is out of range (0..{count - 1})')
+    return f'cuda:{index}'
+
+
+def gpu_index_from_device(device: str) -> int | None:
+    if device is None or device == 'cpu' or not str(device).startswith('cuda'):
+        return None
+    if device == 'cuda':
+        return 0
+    _, _, suffix = device.partition(':')
+    return int(suffix) if suffix else 0
 
 def open_PIL_image_as_RGB(image_path: str, existing_pil_image: Image=None):
     if existing_pil_image is None:
-        image = Image.open(image_path)
-    else:
-        image = existing_pil_image
-
-    return image.convert('RGB')
+        with Image.open(image_path) as image:
+            return image.convert('RGB')
+    return existing_pil_image.convert('RGB')
