@@ -34,8 +34,9 @@ class ResizeSuperX(BaseResizeSuperX):
         self.device = device
 
         self.GPU_ram = None
-        if self.device != 'cpu':
-            self.GPU_ram = SuperXUtilities.get_gpu_memory(gpuIndex)
+        mem_index = SuperXUtilities.gpu_index_from_device(self.device)
+        if mem_index is not None:
+            self.GPU_ram = SuperXUtilities.get_gpu_memory(mem_index)
 
     def run(self):
         '''
@@ -53,34 +54,23 @@ class ResizeSuperX(BaseResizeSuperX):
         '''
         with torch.no_grad():
 
-            # default to tile max of 16x
-            applyTileMax: int = tile_max.max_16
+            if scaleToApply not in (2, 8):
+                raise ValueError(f'scale {scaleToApply} is not supported; use 2 or 8')
+
+            if tile_max is None:
+                tile_max = SuperXUtilities.getPerformanceTileMax(device, self.GPU_ram)
+
             apply_sharpening_threshold_first_stage = sharpening_threshold
 
             if scaleToApply == 2:
-                # prepare 2x model
                 model = self.getLoadedModelWithStateDict(modelFolderPath, device, 2)
                 model.eval()
                 applyTileMax = tile_max.max_2
 
-            elif scaleToApply == 8:
-                # prepare 2x model
+            else:
                 model = self.getLoadedModelWithStateDict(modelFolderPath, device, 8)
                 model.eval()
                 applyTileMax = tile_max.max_8
-
-            elif scaleToApply == 16:
-                model = self.getLoadedModelWithStateDict(modelFolderPath, device, 16)
-                model.eval()
-                applyTileMax = tile_max.max_16
-
-            elif scaleToApply == 32:
-                model_2x = model = self.getLoadedModelWithStateDict(modelFolderPath, device, 2)
-                model = self.getLoadedModelWithStateDict(modelFolderPath, device, 16)
-                model.eval()
-                model_2x.eval()
-                apply_sharpening_threshold_first_stage = None
-                applyTileMax = tile_max.max_16
 
             start_time = datetime.now()
             file_name, file_ext = os.path.splitext(os.path.basename(imageInputPath))
@@ -88,7 +78,6 @@ class ResizeSuperX(BaseResizeSuperX):
             print(f'enhancing {file_name}{file_ext} to {scaleToApply}X...')
 
             apply_scale = scaleToApply
-            # just to get the original size
             image = SuperXUtilities.open_PIL_image_as_RGB(imageInputPath)
 
             # apply denoising and smoothing to image before scaling it
@@ -99,16 +88,9 @@ class ResizeSuperX(BaseResizeSuperX):
             upscaled_image_width = original_image_width * scaleToApply
             upscaled_image_height = original_image_height * scaleToApply
 
-            if scaleToApply == 32:
-                apply_scale = 16  # we split that into 2 processes, first at 16x and second at 2x
-
             tile_max_padded = applyTileMax - PADDING_EDGE_TO_FIX_ARTIFACTS * 2  # need to reduce tile size because we are adding xx padding to resolve artifacts at edges at want GPU Ram < Ram available
 
             reconstructed_image = self.superX_generate_image_pad(image_file=None, pil_image=image, model=model, scale=apply_scale, tile_max=tile_max_padded, sharpening_threshold=apply_sharpening_threshold_first_stage)
-
-            # for 32x for reprocess the reconstructed image and apply 2x to it
-            if scaleToApply == 32:
-                reconstructed_image = self.superX_generate_image_pad(image_file=None, pil_image=reconstructed_image, model=model_2x, scale=2, tile_max=tile_max.max_2, sharpening_threshold=sharpening_threshold)
 
             # Save to file
             reconstructed_image.save(imageOutput)
@@ -136,16 +118,16 @@ class ResizeSuperX(BaseResizeSuperX):
         model_8x_name = 'xtremertx_model_8x.pth'
         if scale == 2:
             model_2x = net.PT_RRDB_Net_2x(in_channels=3, out_channels=3, channels=64, num_rrdb=4, growth_channels=32).to(device)
-            lm = torch.load(os.path.join(modelFolderPath, model_2x_name), weights_only=False)
-            model_2x.load_state_dict(lm.state_dict(), strict=True)
+            state = SuperXUtilities.load_model_state_dict(os.path.join(modelFolderPath, model_2x_name), device)
+            model_2x.load_state_dict(state, strict=True)
             return model_2x
         if scale == 8:
             model_8x = net.PT_RRDB_Net_8x(in_channels=3, out_channels=3, channels=64, num_rrdb=23, growth_channels=32).to(device)
-            lm = torch.load(os.path.join(modelFolderPath, model_8x_name), weights_only=False)
-            model_8x.load_state_dict(lm.state_dict(), strict=True)
+            state = SuperXUtilities.load_model_state_dict(os.path.join(modelFolderPath, model_8x_name), device)
+            model_8x.load_state_dict(state, strict=True)
             return model_8x
 
-        raise NotImplementedError(f'scale {scale} is not supported as of now')
+        raise ValueError(f'scale {scale} is not supported; use 2 or 8')
 
     def superX_generate_image_pad(self, image_file: str|None, pil_image: Image, model: nn.Module, scale: int=2, apply_tiles: bool=True, tile_max: int=256, sharpening_threshold:float=None) -> Image:
         '''
@@ -240,11 +222,11 @@ class ResizeSuperX(BaseResizeSuperX):
 
                 if isLastRow and not isFirstRow:
                     lower_exclusive = image_height
-                    upper_inclusive = lower_exclusive - tile_size - padding
+                    upper_inclusive = max(0, lower_exclusive - tile_size - padding)
 
                 if isLastCol and not isFirstCol:
                     right_exclusive = image_width
-                    left_inclusive = right_exclusive - tile_size - padding
+                    left_inclusive = max(0, right_exclusive - tile_size - padding)
 
                 # Crop the tile from the image
                 if tiles_per_column == 1 and tiles_per_row == 1:
@@ -283,7 +265,7 @@ class ResizeSuperX(BaseResizeSuperX):
 
         return enhanced_image
 
-if __name__ == "__main__":
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description='Parser for getting arguments',
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
@@ -291,13 +273,15 @@ if __name__ == "__main__":
     parser.add_argument('--model_folder_path', required=False, default='models', type=str, dest='model_folder_path', help='The directory where the model pth files are located.')
     parser.add_argument('--image_input', required=True, default='images/test.jpg', type=str, dest='image_input', help='The image file path of the source image to enhance.')
     parser.add_argument('--image_output', required=True, default='images/test-4X.jpg', type=str, dest='image_output', help='The image file path of the generated enhanced image file name to save.')
-    parser.add_argument('--scale', type=int, default=2, help='scale image: 2, 16, 32. Not supporting 4x or 8x as of now')
-    parser.add_argument("--denoise_input_image", required=False, default=False, type=bool, dest="denoise_input_image", help='If true will denoise the input image prior to enlarge it.')
+    parser.add_argument('--scale', type=int, default=2, choices=[2, 8], help='scale image: 2 or 8')
+    parser.add_argument("--denoise_input_image", required=False, default=False, type=SuperXUtilities.parse_bool, dest="denoise_input_image", help='If true will denoise the input image prior to enlarge it.')
     parser.add_argument('--sharpness', type=float, default=None, help='the sharpness index')
-    parser.add_argument('--device', required=False, default=None, type=str, dest='device', help='None, cpu or cuda')
+    parser.add_argument('--device', required=False, default=None, type=str, dest='device', help='cpu, cuda, cuda:N, or omit to prefer CUDA when available')
     parser.add_argument('--gpu_index', required=False, default=0, type=int, dest='gpu_index', help='if device is cuda can specify the gpu number if many are available')
+    return parser
 
-    args = parser.parse_args()
+if __name__ == "__main__":
+    args = build_parser().parse_args()
 
     app = ResizeSuperX(args.model_folder_path, args.image_input, args.image_output, args.scale, args.denoise_input_image, args.sharpness, args.device, args.gpu_index)
     app.run()
